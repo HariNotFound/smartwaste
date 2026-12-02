@@ -1744,3 +1744,272 @@
   </script>
 </body>
 </html>
+const express = require('express');
+const cors = require('cors');
+const Database = require('better-sqlite3');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+app.use(cors());
+app.use(express.json());
+
+// Initialize SQLite Database
+const db = new Database('gramreward.db');
+db.pragma('journal_mode = WAL');
+
+// ---------------------------------------------------------------------------
+// 1. DATABASE SCHEMA
+// ---------------------------------------------------------------------------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS households (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    meta TEXT NOT NULL,
+    paid_out_ytd REAL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS rates (
+    category TEXT PRIMARY KEY,
+    rate_per_kg REAL NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS transactions (
+    id TEXT PRIMARY KEY,
+    household_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    weight REAL NOT NULL,
+    rate REAL NOT NULL,
+    reward REAL NOT NULL,
+    status TEXT NOT NULL,         -- 'ACCEPTED' | 'REJECTED'
+    payout_status TEXT NOT NULL,  -- 'PENDING_MONTHLY' | 'TRANSFERRED' | 'NOT_ELIGIBLE'
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (household_id) REFERENCES households(id)
+  );
+`);
+
+// ---------------------------------------------------------------------------
+// 2. SEED INITIAL DATA (Runs only if DB is empty)
+// ---------------------------------------------------------------------------
+const householdCount = db.prepare('SELECT COUNT(*) AS count FROM households').get().count;
+
+if (householdCount === 0) {
+  const insertRate = db.prepare('INSERT INTO rates (category, rate_per_kg) VALUES (?, ?)');
+  [
+    ['plastic', 10],
+    ['paper', 8],
+    ['metal', 25],
+    ['organic', 4]
+  ].forEach(([cat, rate]) => insertRate.run(cat, rate));
+
+  const insertHH = db.prepare('INSERT INTO households (id, name, meta, paid_out_ytd) VALUES (?, ?, ?, ?)');
+  insertHH.run('GR-0147', 'K. Murugan & Family', 'Ward 3, Serapanacheri Village • Bank A/C: •••• 4829 (Indian Bank • UPI Active)', 640.00);
+  insertHH.run('GR-0148', 'R. Selvi & Household', 'Ward 1, Serapanacheri Village • Bank A/C: •••• 9104 (Canara Bank • UPI Active)', 495.00);
+  insertHH.run('GR-0149', 'M. Karthik & Family', 'Ward 4, Serapanacheri Village • Bank A/C: •••• 3317 (SBI Rural • UPI Active)', 820.00);
+
+  const insertTx = db.prepare(`
+    INSERT INTO transactions (id, household_id, category, weight, rate, reward, status, payout_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertTx.run('TX-8941', 'GR-0147', 'plastic', 1.20, 10, 12.00, 'ACCEPTED', 'PENDING_MONTHLY');
+  insertTx.run('TX-8940', 'GR-0147', 'paper', 2.00, 8, 16.00, 'ACCEPTED', 'PENDING_MONTHLY');
+  insertTx.run('TX-8939', 'GR-0147', 'metal', 0.80, 25, 20.00, 'ACCEPTED', 'PENDING_MONTHLY');
+  insertTx.run('TX-8938', 'GR-0147', 'stone', 1.45, 0, 0.00, 'REJECTED', 'NOT_ELIGIBLE');
+  insertTx.run('TX-8851', 'GR-0148', 'organic', 6.50, 4, 26.00, 'ACCEPTED', 'PENDING_MONTHLY');
+}
+
+// ---------------------------------------------------------------------------
+// 3. PANCHAYAT ENDPOINTS (DEPOSITOR ID & NAME)
+// ---------------------------------------------------------------------------
+
+// GET all deposits with Depositor ID and Name joined for Panchayat Admin
+app.get('/api/panchayat/deposits', (req, res) => {
+  const rows = db.prepare(`
+    SELECT 
+      t.id AS tx_id,
+      h.id AS depositor_id,
+      h.name AS depositor_name,
+      h.meta AS household_meta,
+      t.category,
+      t.weight,
+      t.rate,
+      t.reward,
+      t.status,
+      t.payout_status,
+      t.created_at
+    FROM transactions t
+    JOIN households h ON t.household_id = h.id
+    ORDER BY t.created_at DESC
+  `).all();
+
+  res.json(rows);
+});
+
+// GET aggregated leaderboard / summary per Depositor (ID, Name, Total Weight, Total Reward)
+app.get('/api/panchayat/depositors', (req, res) => {
+  const depositors = db.prepare(`
+    SELECT 
+      h.id AS depositor_id,
+      h.name AS depositor_name,
+      h.meta AS household_meta,
+      h.paid_out_ytd,
+      COUNT(CASE WHEN t.status = 'ACCEPTED' THEN 1 END) AS accepted_deposits,
+      COUNT(CASE WHEN t.status = 'REJECTED' THEN 1 END) AS rejected_deposits,
+      COALESCE(SUM(CASE WHEN t.status = 'ACCEPTED' THEN t.weight ELSE 0 END), 0) AS total_weight_kg,
+      COALESCE(SUM(CASE WHEN t.status = 'ACCEPTED' AND t.payout_status = 'PENDING_MONTHLY' THEN t.reward ELSE 0 END), 0) AS pending_reward
+    FROM households h
+    LEFT JOIN transactions t ON h.id = t.household_id
+    GROUP BY h.id, h.name, h.meta, h.paid_out_ytd
+    ORDER BY total_weight_kg DESC
+  `).all();
+
+  res.json(depositors);
+});
+
+// ---------------------------------------------------------------------------
+// 4. KIOSK & HOUSEHOLD ENDPOINTS
+// ---------------------------------------------------------------------------
+
+// GET full initial state for frontend sync
+app.get('/api/state', (req, res) => {
+  const householdsList = db.prepare('SELECT * FROM households').all();
+  const households = {};
+  householdsList.forEach(h => {
+    households[h.id] = {
+      id: h.id,
+      name: h.name,
+      meta: h.meta,
+      paidOutYTD: h.paid_out_ytd
+    };
+  });
+
+  const ratesList = db.prepare('SELECT * FROM rates').all();
+  const rates = {};
+  ratesList.forEach(r => { rates[r.category] = r.rate_per_kg; });
+
+  const transactions = db.prepare(`
+    SELECT 
+      t.id,
+      t.household_id AS householdId,
+      h.name AS depositorName,
+      t.category,
+      t.weight,
+      t.rate,
+      t.reward,
+      t.status,
+      t.payout_status AS payoutStatus,
+      t.created_at AS timestamp
+    FROM transactions t
+    JOIN households h ON t.household_id = h.id
+    ORDER BY t.created_at DESC
+  `).all();
+
+  res.json({ households, rates, transactions });
+});
+
+// POST new waste deposit (from Web Kiosk or ESP32 Hardware)
+app.post('/api/deposits', (req, res) => {
+  const { householdId, category, weight } = req.body;
+
+  if (!householdId || !category || !weight || weight <= 0) {
+    return res.status(400).json({ error: 'Valid householdId, category, and positive weight are required.' });
+  }
+
+  const household = db.prepare('SELECT * FROM households WHERE id = ?').get(householdId.toUpperCase());
+  if (!household) {
+    return res.status(404).json({ error: `Household ID ${householdId} not registered.` });
+  }
+
+  const txId = 'TX-' + Math.floor(1000 + Math.random() * 9000);
+  const isRejected = category === 'stone';
+  let rate = 0;
+  let reward = 0;
+
+  if (!isRejected) {
+    const rateRow = db.prepare('SELECT rate_per_kg FROM rates WHERE category = ?').get(category);
+    if (!rateRow) return res.status(400).json({ error: 'Invalid waste category.' });
+    rate = rateRow.rate_per_kg;
+    reward = +(weight * rate).toFixed(2);
+  }
+
+  const status = isRejected ? 'REJECTED' : 'ACCEPTED';
+  const payoutStatus = isRejected ? 'NOT_ELIGIBLE' : 'PENDING_MONTHLY';
+
+  db.prepare(`
+    INSERT INTO transactions (id, household_id, category, weight, rate, reward, status, payout_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(txId, household.id, category, weight, rate, reward, status, payoutStatus);
+
+  res.status(201).json({
+    id: txId,
+    depositorId: household.id,
+    depositorName: household.name,
+    category,
+    weight,
+    rate,
+    reward,
+    status,
+    payoutStatus
+  });
+});
+
+// POST register a new village household
+app.post('/api/households', (req, res) => {
+  const { id, name, meta } = req.body;
+  if (!id || !name) {
+    return res.status(400).json({ error: 'Household ID and Name are required.' });
+  }
+
+  const cleanId = id.trim().toUpperCase();
+  try {
+    db.prepare('INSERT INTO households (id, name, meta, paid_out_ytd) VALUES (?, ?, ?, 0)')
+      .run(cleanId, name.trim(), meta || 'Serapanacheri Village • Ration-Linked ID Verified');
+    res.status(201).json({ id: cleanId, name: name.trim(), meta, paidOutYTD: 0 });
+  } catch (err) {
+    res.status(409).json({ error: `Household ID ${cleanId} already exists.` });
+  }
+});
+
+// PUT update Panchayat reward rates
+app.put('/api/rates', (req, res) => {
+  const { plastic, paper, metal, organic } = req.body;
+  const update = db.prepare('UPDATE rates SET rate_per_kg = ? WHERE category = ?');
+  if (plastic) update.run(plastic, 'plastic');
+  if (paper) update.run(paper, 'paper');
+  if (metal) update.run(metal, 'metal');
+  if (organic) update.run(organic, 'organic');
+  res.json({ message: 'Rates updated successfully.' });
+});
+
+// POST trigger monthly payout for a household
+app.post('/api/payouts/:householdId', (req, res) => {
+  const hhId = req.params.householdId.toUpperCase();
+  const pending = db.prepare(`
+    SELECT COALESCE(SUM(reward), 0) AS amount
+    FROM transactions
+    WHERE household_id = ? AND status = 'ACCEPTED' AND payout_status = 'PENDING_MONTHLY'
+  `).get(hhId);
+
+  if (pending.amount <= 0) {
+    return res.status(400).json({ error: 'No pending monthly balance to transfer.' });
+  }
+
+  const transferTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE transactions SET payout_status = 'TRANSFERRED'
+      WHERE household_id = ? AND status = 'ACCEPTED' AND payout_status = 'PENDING_MONTHLY'
+    `).run(hhId);
+
+    db.prepare(`
+      UPDATE households SET paid_out_ytd = paid_out_ytd + ? WHERE id = ?
+    `).run(pending.amount, hhId);
+  });
+
+  transferTx();
+  res.json({ householdId: hhId, transferredAmount: pending.amount });
+});
+
+app.listen(PORT, () => {
+  console.log(`GramReward Backend running at http://localhost:${PORT}`);
+});
